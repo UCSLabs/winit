@@ -60,3 +60,8 @@ changelog entry.
 ### Fixed
 
 - On Wayland, `with_activation_token` no longer panics on a token with a NUL in it.
+
+### Changed
+
+- On Wayland, sending the clipboard or PRIMARY selection to another client stops after two
+  seconds without write progress. At most four sends can run concurrently.
