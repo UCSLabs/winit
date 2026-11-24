@@ -51,6 +51,8 @@ changelog entry.
   picture) the clipboard offers, with a size cap.
 - On Wayland, add `Clipboard::offers`, which says whether the clipboard offers a MIME type
   without reading it, and read the clipboard against one overall deadline.
+- On Wayland, add `Clipboard::start_file_drag`, which drags files out of a window to other
+  programs as a `text/uri-list` and says whether they were dropped.
 - On Wayland, add `WindowExtStartupNotify::activate_with_token`; on X11 it focuses the window.
 
 ### Fixed
