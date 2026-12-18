@@ -643,6 +643,12 @@ impl Window {
         data.outputs().next().map(MonitorHandle::new)
     }
 
+    /// Every output the window is on, in the order it entered them.
+    pub fn current_monitors(&self) -> Vec<MonitorHandle> {
+        let Some(data) = self.window.wl_surface().data::<SurfaceData>() else { return Vec::new() };
+        data.outputs().map(MonitorHandle::new).collect()
+    }
+
     #[inline]
     pub fn available_monitors(&self) -> Vec<MonitorHandle> {
         self.monitors.lock().unwrap().clone()
