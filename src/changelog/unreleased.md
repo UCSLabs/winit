@@ -55,5 +55,4 @@ changelog entry.
 
 ### Fixed
 
-- On Wayland, an activation token with a NUL in it, given to `with_activation_token`, is dropped
-  with a warning instead of panicking.
+- On Wayland, `with_activation_token` no longer panics on a token with a NUL in it.
