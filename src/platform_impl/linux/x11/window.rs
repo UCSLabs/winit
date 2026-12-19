@@ -1826,12 +1826,13 @@ impl UnownedWindow {
         Ok(token)
     }
 
-    #[inline]
     /// The token isn't needed on X11: `_NET_ACTIVE_WINDOW` is asked for as [`Self::focus_window`].
+    #[inline]
     pub fn activate_with_token(&self, _token: ActivationToken) {
         self.focus_window();
     }
 
+    #[inline]
     pub fn request_activation_token(&self) -> Result<AsyncRequestSerial, NotSupportedError> {
         let serial = AsyncRequestSerial::get();
         self.activation_sender

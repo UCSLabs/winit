@@ -176,7 +176,7 @@ impl Window {
         if let (Some(xdg_activation), Some(token)) =
             (xdg_activation.as_ref(), attributes.platform_specific.activation_token)
         {
-            xdg_activation.activate(token.token, &surface);
+            activate(xdg_activation, token, &surface);
         }
 
         // XXX Do initial commit.
@@ -568,11 +568,7 @@ impl Window {
             warn!("`activate_with_token` isn't supported");
             return;
         };
-        // A Wayland string can't hold a NUL (the request would panic on it); no token has one.
-        if token.token.contains('\0') {
-            return;
-        }
-        xdg_activation.activate(token.token, self.surface());
+        activate(xdg_activation, token, self.surface());
     }
 
     #[inline]
@@ -776,4 +772,14 @@ impl TryFrom<&str> for Theme {
             Err(())
         }
     }
+}
+
+/// Activate `surface` with `token`. A Wayland string can't hold a NUL, and the request would panic
+/// on one, so a token that has one is dropped; no token a compositor gives out has one.
+fn activate(xdg_activation: &XdgActivationV1, token: ActivationToken, surface: &WlSurface) {
+    if token.token.contains('\0') {
+        warn!("An activation token with a NUL in it is dropped");
+        return;
+    }
+    xdg_activation.activate(token.token, surface);
 }

@@ -51,3 +51,9 @@ changelog entry.
   picture) the clipboard offers, with a size cap.
 - On Wayland, add `Clipboard::offers`, which says whether the clipboard offers a MIME type
   without reading it, and read the clipboard against one overall deadline.
+- On Wayland, add `WindowExtStartupNotify::activate_with_token`; on X11 it focuses the window.
+
+### Fixed
+
+- On Wayland, an activation token with a NUL in it, given to `with_activation_token`, is dropped
+  with a warning instead of panicking.
