@@ -8,6 +8,7 @@ use std::io;
 use std::sync::MutexGuard;
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::InvalidateRgn;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, EnableMenuItem, GetMenu, GetSystemMenu, GetWindowLongW, SendMessageW,
     SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_BOTTOM, HWND_NOTOPMOST,
@@ -324,6 +325,10 @@ impl WindowFlags {
             return;
         }
 
+        let shown = diff.contains(WindowFlags::VISIBLE)
+            && new.contains(WindowFlags::VISIBLE)
+            && !new.contains(WindowFlags::MINIMIZED);
+
         if new.contains(WindowFlags::VISIBLE) {
             let flag = if !self.contains(WindowFlags::MARKER_ACTIVATE) {
                 self.set(WindowFlags::MARKER_ACTIVATE, true);
@@ -422,6 +427,15 @@ impl WindowFlags {
                 SetWindowPos(window, 0, 0, 0, 0, 0, flags);
                 SendMessageW(window, event_loop::SET_RETAIN_STATE_ON_SIZE_MSG_ID.get(), 0, 0);
             }
+        }
+
+        // Hiding a window takes the keyboard focus from it. In a thread that isn't in the
+        // foreground it stays the active window though, so showing it again activates nothing, and
+        // neither that nor a later click gives it the focus back: `Focused(true)` is never sent.
+        // Maximizing a hidden window does the same, as it shows the window and hides it again.
+        // This is the focus within the thread: it doesn't bring the window to the foreground.
+        if shown && unsafe { GetActiveWindow() == window && GetFocus() == 0 } {
+            unsafe { SetFocus(window) };
         }
     }
 

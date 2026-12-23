@@ -56,3 +56,6 @@ changelog entry.
 ### Fixed
 
 - On Wayland, `with_activation_token` no longer panics on a token with a NUL in it.
+- On Windows, fix a window that was hidden, or maximized while hidden, being without the keyboard
+  focus once shown when the program isn't in the foreground.
+- On Windows, don't beep at characters typed into an active window without the keyboard focus.
