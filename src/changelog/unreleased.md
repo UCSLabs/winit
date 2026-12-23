@@ -51,9 +51,11 @@ changelog entry.
   picture) the clipboard offers, with a size cap.
 - On Wayland, add `Clipboard::offers`, which says whether the clipboard offers a MIME type
   without reading it, and read the clipboard against one overall deadline.
+- On Wayland, add `WindowExtStartupNotify::activate_with_token`; on X11 it focuses the window.
 
 ### Fixed
 
+- On Wayland, `with_activation_token` no longer panics on a token with a NUL in it.
 - On Windows, fix a window that was hidden, or maximized while hidden, being without the keyboard
   focus once shown when the program isn't in the foreground.
 - On Windows, don't beep at characters typed into an active window without the keyboard focus.
