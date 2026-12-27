@@ -51,7 +51,17 @@ changelog entry.
   picture) the clipboard offers, with a size cap.
 - On Wayland, add `Clipboard::offers`, which says whether the clipboard offers a MIME type
   without reading it, and read the clipboard against one overall deadline.
+- On Wayland, add `Clipboard::load_primary_text` and `Clipboard::store_primary_text`. These use
+  the compositor's separate PRIMARY selection for selected text and middle-click paste where
+  supported. Reads take a caller-supplied byte cap up to 64 MiB and give up after two seconds.
+  Missing PRIMARY text returns `NotFound`. Writes require prior input and refuse text over 64 MiB.
 - On Wayland, add `WindowExtStartupNotify::activate_with_token`; on X11 it focuses the window.
+
+### Changed
+
+- On Wayland, sending the clipboard or PRIMARY selection to another client stops after two
+  seconds without write progress or 30 seconds total. Four sends can run concurrently.
+  Requests above that limit receive an empty transfer.
 
 ### Fixed
 
