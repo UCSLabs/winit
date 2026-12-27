@@ -32,7 +32,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Controls::{HOVER_DEFAULT, WM_MOUSELEAVE};
 use windows_sys::Win32::UI::Input::Ime::{GCS_COMPSTR, GCS_RESULTSTR, ISC_SHOWUICOMPOSITIONWINDOW};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_RETURN,
 };
 use windows_sys::Win32::UI::Input::Pointer::{
     POINTER_FLAG_DOWN, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
@@ -1114,6 +1114,14 @@ pub(super) unsafe extern "system" fn public_window_callback(
     result
 }
 
+/// Whether all `DefWindowProc` does with this `WM_SYSCHAR` is beep.
+///
+/// Without Alt (bit 29) it is an ordinary character, sent to the active window because no window
+/// has the focus. Enter still restores a minimized window.
+fn only_beeps(wparam: WPARAM, lparam: LPARAM, is_minimized: impl FnOnce() -> bool) -> bool {
+    lparam & (1 << 29) == 0 && !(wparam == usize::from(VK_RETURN) && is_minimized())
+}
+
 unsafe fn public_window_callback_inner(
     window: HWND,
     msg: u32,
@@ -1771,10 +1779,8 @@ unsafe fn public_window_callback_inner(
             }
         },
 
-        // Without Alt (bit 29) this is an ordinary character, sent to the active window because no
-        // window has the focus. The keyboard handler above has taken it, and `DefWindowProc` would
-        // only beep. (A minimized window is restored by it on Enter.)
-        WM_SYSCHAR if lparam & (1 << 29) == 0 && !util::is_minimized(window) => {
+        // The keyboard handler above has taken the character, and `DefWindowProc` would only beep.
+        WM_SYSCHAR if only_beeps(wparam, lparam, || util::is_minimized(window)) => {
             result = ProcResult::Value(0);
         },
 
@@ -2680,5 +2686,25 @@ fn get_pointer_move_kind(
         PointerMoveKind::Leave
     } else {
         PointerMoveKind::None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_characters_without_alt_are_kept_from_the_default_handler() {
+        const ALT: LPARAM = 1 << 29;
+        let letter = usize::from(b'a');
+        let enter = usize::from(VK_RETURN);
+        assert!(only_beeps(letter, 1, || false));
+        assert!(only_beeps(enter, 1, || false));
+        assert!(only_beeps(letter, 1, || true));
+        // It restores a minimized window.
+        assert!(!only_beeps(enter, 1, || true));
+        // With Alt it opens a menu.
+        assert!(!only_beeps(letter, ALT | 1, || false));
+        assert!(!only_beeps(letter, ALT | 1, || true));
     }
 }
