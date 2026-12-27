@@ -130,3 +130,16 @@ fn a_reader_making_progress_still_hits_the_total_send_ceiling() {
     let received = reader.join().unwrap();
     assert!(received > 0 && received < text.len());
 }
+
+#[test]
+fn a_primary_offer_matches_its_source_across_seats() {
+    let selections = [("local;primary=1", "first"), ("local;primary=2", "second")];
+    let offer = |marker: &str| [marker.to_owned(), "text/plain".to_owned()];
+    let read = |marker: &str, cap| {
+        primary_offer_text(&offer(marker), "local", selections.into_iter(), cap)
+    };
+    assert_eq!(read("local;primary=2", 6).unwrap().unwrap(), "second");
+    assert_eq!(read("local;primary=2", 5).unwrap().unwrap_err().kind(), ErrorKind::InvalidData);
+    assert_eq!(read("local;primary=3", 32).unwrap().unwrap_err().kind(), ErrorKind::NotFound);
+    assert!(read("another;primary=2", 32).is_none());
+}

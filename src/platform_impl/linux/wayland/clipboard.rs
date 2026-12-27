@@ -77,6 +77,7 @@ struct Inner {
     active_seat: Option<ObjectId>,
     /// The selection we offer, until another client takes the selection.
     owned: Option<OwnedSelection>,
+    primary_generation: u64,
 }
 
 #[derive(Debug)]
@@ -86,9 +87,16 @@ struct SeatClipboard {
     primary: Option<PrimarySelectionDevice>,
     // SCTK's PrimarySelectionSource destroys its proxy when dropped. This also covers replacing
     // the selection, a compositor cancellation, and removal of the entire seat.
-    owned_primary: Option<(PrimarySelectionSource, Arc<str>)>,
+    owned_primary: Option<OwnedPrimary>,
     /// The serial of the latest input event on this seat, which setting the selection needs.
     serial: Option<u32>,
+}
+
+#[derive(Debug)]
+struct OwnedPrimary {
+    source: PrimarySelectionSource,
+    marker: String,
+    text: Arc<str>,
 }
 
 #[derive(Debug)]
@@ -188,13 +196,12 @@ impl ClipboardState {
     /// Sends our selection's text through the pipe the compositor gave us.
     pub fn send(&self, source: &WlDataSource, mime_type: &str, pipe: WritePipe) {
         let Some(text) = self.owned_text(source) else { return };
-        self.send_text(text, mime_type, pipe);
+        if TEXT_MIME_TYPES.contains(&mime_type) || mime_type == self.marker {
+            self.send_text(text, pipe);
+        }
     }
 
-    fn send_text(&self, text: Arc<str>, mime_type: &str, pipe: WritePipe) {
-        if !TEXT_MIME_TYPES.contains(&mime_type) && mime_type != self.marker {
-            return;
-        }
+    fn send_text(&self, text: Arc<str>, pipe: WritePipe) {
         let file = File::from(OwnedFd::from(pipe));
         let Some(permit) = SendPermit::acquire(&self.active_sends) else {
             debug!(
@@ -227,23 +234,38 @@ impl ClipboardState {
     }
 
     pub fn load_primary_text(&self, max_bytes: usize) -> io::Result<String> {
-        let inner = self.inner.lock().map_err(|_| io::Error::other("clipboard lock poisoned"))?;
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| io::Error::new(ErrorKind::Other, "clipboard lock poisoned"))?;
         let entry =
             Self::active_device(&inner).ok_or_else(|| io::Error::from(ErrorKind::NotFound))?;
         let device =
             entry.primary.as_ref().ok_or_else(|| io::Error::from(ErrorKind::Unsupported))?;
         let max_bytes = max_bytes.min(MAX_CLIPBOARD_BYTES);
-        let owned = entry.owned_primary.as_ref().map(|(_, text)| text.as_ref());
+        let owned = entry.owned_primary.as_ref().map(|owned| owned.text.as_ref());
         let Some(offer) = device.data().selection_offer() else {
             return primary_owned_text(owned, max_bytes);
         };
-        let (is_ours, mime) = offer.with_mime_types(|types| {
-            (types.iter().any(|mime| mime == &self.marker), preferred_text_type(types))
-        });
-        if is_ours {
-            return primary_owned_text(owned, max_bytes);
-        }
-        let mime = mime.ok_or_else(|| io::Error::from(ErrorKind::NotFound))?;
+        // A compositor can relay one seat's selection to another seat. Match the exact
+        // live source, rather than assuming it belongs to the active seat.
+        let mime = offer.with_mime_types(|types| {
+            let selections = inner.seats.iter().filter_map(|seat| {
+                seat.owned_primary
+                    .as_ref()
+                    .map(|owned| (owned.marker.as_str(), owned.text.as_ref()))
+            });
+            if let Some(result) = primary_offer_text(types, &self.marker, selections, max_bytes) {
+                return result.map(PrimaryOffer::Owned);
+            }
+            preferred_text_type(types)
+                .map(PrimaryOffer::External)
+                .ok_or_else(|| io::Error::from(ErrorKind::NotFound))
+        })?;
+        let mime = match mime {
+            PrimaryOffer::Owned(text) => return Ok(text),
+            PrimaryOffer::External(mime) => mime,
+        };
         let pipe = offer.receive(mime.to_string())?;
         drop(inner);
         self.read_text(OwnedFd::from(pipe), max_bytes)
@@ -258,8 +280,14 @@ impl ClipboardState {
         }
         let manager =
             self.primary_manager.as_ref().ok_or_else(|| io::Error::from(ErrorKind::Unsupported))?;
-        let mut inner =
-            self.inner.lock().map_err(|_| io::Error::other("clipboard lock poisoned"))?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| io::Error::new(ErrorKind::Other, "clipboard lock poisoned"))?;
+        inner.primary_generation = inner.primary_generation.checked_add(1).ok_or_else(|| {
+            io::Error::new(ErrorKind::Other, "PRIMARY selection marker exhausted")
+        })?;
+        let marker = format!("{};primary={}", self.marker, inner.primary_generation);
         let seat = Self::active_device(&inner).map(|entry| entry.seat.clone());
         let entry = inner
             .seats
@@ -268,15 +296,15 @@ impl ClipboardState {
             .ok_or_else(|| io::Error::from(ErrorKind::NotFound))?;
         let device =
             entry.primary.as_ref().ok_or_else(|| io::Error::from(ErrorKind::Unsupported))?;
-        let serial = entry
-            .serial
-            .ok_or_else(|| io::Error::other("no input to set the primary selection for"))?;
-        let types = TEXT_MIME_TYPES.into_iter().chain(std::iter::once(self.marker.as_str()));
+        let serial = entry.serial.ok_or_else(|| {
+            io::Error::new(ErrorKind::Other, "no input to set the primary selection for")
+        })?;
+        let types = TEXT_MIME_TYPES.into_iter().chain(std::iter::once(marker.as_str()));
         let source = manager.create_selection_source(&self.queue_handle, types);
         source.set_selection(device, serial);
-        entry.owned_primary = Some((source, text.into()));
+        entry.owned_primary = Some(OwnedPrimary { source, marker, text: text.into() });
         drop(inner);
-        self.connection.flush().map_err(io::Error::other)
+        self.connection.flush().map_err(|error| io::Error::new(ErrorKind::Other, error))
     }
 
     pub fn load_text(&self) -> io::Result<String> {
@@ -427,11 +455,12 @@ impl PrimarySelectionSourceHandler for WinitState {
                 .seats
                 .iter()
                 .filter_map(|seat| seat.owned_primary.as_ref())
-                .find(|(owned, _)| owned.inner() == source)
-                .map(|(_, text)| text.clone())
+                .find(|owned| owned.source.inner() == source)
+                .filter(|owned| TEXT_MIME_TYPES.contains(&mime.as_str()) || mime == owned.marker)
+                .map(|owned| owned.text.clone())
         });
         if let Some(text) = text {
-            self.clipboard.send_text(text, &mime, pipe);
+            self.clipboard.send_text(text, pipe);
         }
     }
 
@@ -443,7 +472,7 @@ impl PrimarySelectionSourceHandler for WinitState {
     ) {
         if let Ok(mut inner) = self.clipboard.inner.lock() {
             if let Some(entry) = inner.seats.iter_mut().find(|seat| {
-                seat.owned_primary.as_ref().is_some_and(|(owned, _)| owned.inner() == source)
+                seat.owned_primary.as_ref().is_some_and(|owned| owned.source.inner() == source)
             }) {
                 entry.owned_primary = None;
             }
@@ -498,6 +527,24 @@ fn read_within(mut file: File, max_bytes: usize, limit: Duration) -> io::Result<
             Err(error) => return Err(error),
         }
     }
+}
+
+enum PrimaryOffer {
+    Owned(String),
+    External(&'static str),
+}
+
+fn primary_offer_text<'a>(
+    types: &[String],
+    marker: &str,
+    mut selections: impl Iterator<Item = (&'a str, &'a str)>,
+    max_bytes: usize,
+) -> Option<io::Result<String>> {
+    let offered = types
+        .iter()
+        .find(|ty| ty.strip_prefix(marker).is_some_and(|suffix| suffix.starts_with(";primary=")))?;
+    let text = selections.find_map(|(marker, text)| (marker == offered).then_some(text));
+    Some(primary_owned_text(text, max_bytes))
 }
 
 fn primary_owned_text(text: Option<&str>, max_bytes: usize) -> io::Result<String> {

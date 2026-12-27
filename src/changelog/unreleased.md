@@ -57,12 +57,12 @@ changelog entry.
   Missing PRIMARY text returns `NotFound`. Writes require prior input and refuse text over 64 MiB.
 - On Wayland, add `WindowExtStartupNotify::activate_with_token`; on X11 it focuses the window.
 
-### Fixed
-
-- On Wayland, `with_activation_token` no longer panics on a token with a NUL in it.
-
 ### Changed
 
 - On Wayland, sending the clipboard or PRIMARY selection to another client stops after two
   seconds without write progress or 30 seconds total. Four sends can run concurrently.
   Requests above that limit receive an empty transfer.
+
+### Fixed
+
+- On Wayland, `with_activation_token` no longer panics on a token with a NUL in it.
