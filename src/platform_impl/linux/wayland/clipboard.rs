@@ -46,6 +46,7 @@ const TEXT_MIME_TYPES: [&str; 5] =
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a clipboard send can go without making progress.
 const SEND_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+const SEND_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The most bytes read from another client's selection.
 const MAX_CLIPBOARD_BYTES: usize = 64 * 1024 * 1024;
@@ -195,23 +196,18 @@ impl ClipboardState {
             return;
         }
         let file = File::from(OwnedFd::from(pipe));
-        if self
-            .active_sends
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                (count < MAX_ACTIVE_SENDS).then(|| count + 1)
-            })
-            .is_err()
-        {
+        let Some(permit) = SendPermit::acquire(&self.active_sends) else {
             debug!(
                 "Refusing a Wayland clipboard send: {MAX_ACTIVE_SENDS} transfers already active"
             );
             return;
-        }
-        let permit = SendPermit(self.active_sends.clone());
+        };
         // The reader may be slow, or be this very process: write off the event loop.
         let spawned = std::thread::Builder::new().name("winit-clipboard".into()).spawn(move || {
             let _permit = permit;
-            if let Err(error) = write_with_idle_timeout(file, text.as_bytes(), SEND_IDLE_TIMEOUT) {
+            if let Err(error) =
+                write_with_deadlines(file, text.as_bytes(), SEND_IDLE_TIMEOUT, SEND_TOTAL_TIMEOUT)
+            {
                 if error.kind() != ErrorKind::BrokenPipe {
                     warn!("Failed to send the clipboard: {error}");
                 }
@@ -230,28 +226,27 @@ impl ClipboardState {
             .or_else(|| inner.seats.first())
     }
 
-    pub fn load_primary_text(&self) -> io::Result<String> {
+    pub fn load_primary_text(&self, max_bytes: usize) -> io::Result<String> {
         let inner = self.inner.lock().map_err(|_| io::Error::other("clipboard lock poisoned"))?;
         let entry =
             Self::active_device(&inner).ok_or_else(|| io::Error::from(ErrorKind::NotFound))?;
         let device =
             entry.primary.as_ref().ok_or_else(|| io::Error::from(ErrorKind::Unsupported))?;
-        let owned = entry.owned_primary.as_ref().map(|(_, text)| text);
+        let max_bytes = max_bytes.min(MAX_CLIPBOARD_BYTES);
+        let owned = entry.owned_primary.as_ref().map(|(_, text)| text.as_ref());
         let Some(offer) = device.data().selection_offer() else {
-            return owned
-                .map(|text| text.to_string())
-                .ok_or_else(|| io::Error::from(ErrorKind::NotFound));
+            return primary_owned_text(owned, max_bytes);
         };
         let (is_ours, mime) = offer.with_mime_types(|types| {
             (types.iter().any(|mime| mime == &self.marker), preferred_text_type(types))
         });
-        if let (true, Some(text)) = (is_ours, owned) {
-            return Ok(text.to_string());
+        if is_ours {
+            return primary_owned_text(owned, max_bytes);
         }
         let mime = mime.ok_or_else(|| io::Error::from(ErrorKind::NotFound))?;
         let pipe = offer.receive(mime.to_string())?;
         drop(inner);
-        self.read_text(OwnedFd::from(pipe))
+        self.read_text(OwnedFd::from(pipe), max_bytes)
     }
 
     pub fn store_primary_text(&self, text: String) -> io::Result<()> {
@@ -315,14 +310,14 @@ impl ClipboardState {
             other => io::Error::new(ErrorKind::Other, other.to_string()),
         })?;
         drop(inner);
-        self.read_text(OwnedFd::from(pipe))
+        self.read_text(OwnedFd::from(pipe), MAX_CLIPBOARD_BYTES)
     }
 
-    fn read_text(&self, pipe: OwnedFd) -> io::Result<String> {
+    fn read_text(&self, pipe: OwnedFd, max_bytes: usize) -> io::Result<String> {
         // The source only writes once the compositor has our request.
         self.connection.flush().map_err(|error| io::Error::new(ErrorKind::Other, error))?;
 
-        let bytes = read_with_timeout(File::from(pipe), MAX_CLIPBOARD_BYTES)?;
+        let bytes = read_with_timeout(File::from(pipe), max_bytes)?;
         let text = String::from_utf8_lossy(&bytes);
         // `text/*` types use CRLF line endings, but applications expect LF.
         Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
@@ -505,7 +500,26 @@ fn read_within(mut file: File, max_bytes: usize, limit: Duration) -> io::Result<
     }
 }
 
+fn primary_owned_text(text: Option<&str>, max_bytes: usize) -> io::Result<String> {
+    let text = text.ok_or_else(|| io::Error::from(ErrorKind::NotFound))?;
+    if text.len() > max_bytes {
+        return Err(io::Error::new(ErrorKind::InvalidData, "the primary selection is too large"));
+    }
+    Ok(text.to_owned())
+}
+
 struct SendPermit(Arc<AtomicUsize>);
+
+impl SendPermit {
+    fn acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
+        active
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < MAX_ACTIVE_SENDS).then(|| count + 1)
+            })
+            .ok()?;
+        Some(Self(active.clone()))
+    }
+}
 
 impl Drop for SendPermit {
     fn drop(&mut self) {
@@ -535,8 +549,15 @@ fn wait_for_pipe(file: &File, flags: PollFlags, deadline: Instant) -> io::Result
     }
 }
 
-fn write_with_idle_timeout(mut file: File, mut bytes: &[u8], limit: Duration) -> io::Result<()> {
-    let mut deadline = Instant::now() + limit;
+fn write_with_deadlines(
+    mut file: File,
+    mut bytes: &[u8],
+    idle: Duration,
+    total: Duration,
+) -> io::Result<()> {
+    let start = Instant::now();
+    let ceiling = start + total;
+    let mut deadline = (start + idle).min(ceiling);
     nonblocking(&file)?;
     while !bytes.is_empty() {
         remaining(deadline)?;
@@ -545,7 +566,7 @@ fn write_with_idle_timeout(mut file: File, mut bytes: &[u8], limit: Duration) ->
             Ok(written) => {
                 bytes =
                     bytes.get(written..).ok_or_else(|| io::Error::from(ErrorKind::InvalidData))?;
-                deadline = Instant::now() + limit;
+                deadline = (Instant::now() + idle).min(ceiling);
             },
             Err(error) if error.kind() == ErrorKind::Interrupted => {},
             Err(error) if error.kind() == ErrorKind::WouldBlock => {

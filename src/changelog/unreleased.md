@@ -53,8 +53,8 @@ changelog entry.
   without reading it, and read the clipboard against one overall deadline.
 - On Wayland, add `Clipboard::load_primary_text` and `Clipboard::store_primary_text`. These use
   the compositor's separate PRIMARY selection for selected text and middle-click paste where
-  supported. Reading another client is subject to the same two-second deadline and 64 MiB limit
-  as the regular clipboard.
+  supported. Reads take a caller-supplied byte cap up to 64 MiB and give up after two seconds.
+  Missing PRIMARY text returns `NotFound`. Writes require prior input and refuse text over 64 MiB.
 - On Wayland, add `WindowExtStartupNotify::activate_with_token`; on X11 it focuses the window.
 
 ### Fixed
@@ -64,4 +64,5 @@ changelog entry.
 ### Changed
 
 - On Wayland, sending the clipboard or PRIMARY selection to another client stops after two
-  seconds without write progress. At most four sends can run concurrently.
+  seconds without write progress or 30 seconds total. Four sends can run concurrently.
+  Requests above that limit receive an empty transfer.

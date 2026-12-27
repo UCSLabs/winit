@@ -81,12 +81,16 @@ impl Clipboard {
     }
 
     /// Reads the active seat's PRIMARY selection, independently of the regular clipboard.
-    /// External transfers use the same time and size limits as [`Clipboard::load_text`].
-    pub fn load_primary_text(&self) -> io::Result<String> {
-        self.state()?.load_primary_text()
+    /// Reads at most `max_bytes` of source text, capped at 64 MiB, with a two-second
+    /// timeout for external transfers. Offers without text return [`io::ErrorKind::NotFound`].
+    /// A regular clipboard offer without text returns [`io::ErrorKind::InvalidData`].
+    pub fn load_primary_text(&self, max_bytes: usize) -> io::Result<String> {
+        self.state()?.load_primary_text(max_bytes)
     }
 
-    /// Offers text as the active seat's PRIMARY selection in response to input, if supported.
+    /// Offers text as the active seat's PRIMARY selection. Requires prior input on the seat
+    /// and refuses text larger than 64 MiB. Requests beyond four concurrent clipboard
+    /// sends receive an empty transfer.
     pub fn store_primary_text(&self, text: impl Into<String>) -> io::Result<()> {
         self.state()?.store_primary_text(text.into())
     }
