@@ -103,14 +103,16 @@ impl Clipboard {
         self.state()?.store_text(text.into())
     }
 
-    /// Starts dragging `paths` (files that exist) out of the window, to whatever the pointer
-    /// goes to: other programs get them as a `text/uri-list`. It starts from the surface that took
-    /// the latest button press, so call it while that button is down. Once the compositor takes the
-    /// drag, this window gets no more pointer events until the drag ends.
+    /// Starts dragging `paths` (absolute paths of files that exist) out of the window, to whatever
+    /// the pointer goes to: other programs get them as a `text/uri-list`. It starts from the
+    /// surface that took the latest button press, and fails when that button isn't down any more,
+    /// or when it already started a drag. Once the compositor takes the drag, this window gets no
+    /// more pointer events until the drag ends.
     ///
-    /// `ended` is called on the event loop's thread once the drag is over, with whether the files
-    /// were let go on something that may still read them (`false`: the drag was cancelled). It is
-    /// not called when this returns an error, nor by a compositor that never says how a drag ended.
+    /// `ended` is called once the drag is over, with whether the files were let go on something
+    /// that may still read them (`false`: the drag was cancelled). That is on the event loop's
+    /// thread, or, when the compositor never said how the drag ended, on the thread that starts the
+    /// next one. It is not called when this returns an error, nor when the event loop ends first.
     pub fn start_file_drag(
         &self,
         paths: &[std::path::PathBuf],

@@ -79,7 +79,7 @@ struct Inner {
     /// The selection we offer, until another client takes the selection.
     owned: Option<OwnedSelection>,
     /// The files of a drag we started, until it ends.
-    dragging: Option<OwnedDrag>,
+    dragging: Dragging,
 }
 
 #[derive(Debug)]
@@ -88,21 +88,69 @@ struct SeatClipboard {
     device: WlDataDevice,
     /// The serial of the latest input event on this seat, which setting the selection needs.
     serial: Option<u32>,
-    /// The surface that took the latest button press on this seat: where a drag starts from.
-    pressed: Option<WlSurface>,
-    /// The serial of that press: a drag must name a button's serial, not a key's.
-    press_serial: Option<u32>,
+    /// The latest button press on this seat, while a drag can still start from it.
+    press: Option<Press>,
 }
 
-/// The `text/uri-list` of a drag of files we started.
+/// A button press on one of our surfaces: a drag must name both, and a button's serial, not a
+/// key's.
 #[derive(Debug)]
-struct OwnedDrag {
-    source: WlDataSource,
+struct Press {
+    surface: WlSurface,
+    serial: u32,
+    button: u32,
+}
+
+/// The `text/uri-list` of a drag of files we started. (`S` is its source; the tests have one of
+/// their own.)
+#[derive(Debug)]
+struct OwnedDrag<S = WlDataSource> {
+    source: S,
     uris: Arc<str>,
     /// Whether the files were let go on a window. A cancel after that may only mean that the
     /// window never said it was done with them, so they count as dropped all the same.
     dropped: bool,
     ended: Ended,
+}
+
+impl<S> OwnedDrag<S> {
+    /// Says how the drag ended. Not to be called with the state locked.
+    fn tell(self) {
+        (self.ended.0)(self.dropped);
+    }
+}
+
+/// The drag we started, until it ends.
+#[derive(Debug)]
+struct Dragging<S = WlDataSource>(Option<OwnedDrag<S>>);
+
+impl<S> Default for Dragging<S> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<S: PartialEq> Dragging<S> {
+    /// The list of files, when `source` is our drag's.
+    fn uris(&self, source: &S) -> Option<Arc<str>> {
+        self.0.as_ref().filter(|drag| &drag.source == source).map(|drag| drag.uris.clone())
+    }
+
+    /// Notes that the files were let go on a window, when `source` is our drag's.
+    fn note_drop(&mut self, source: &S) {
+        if let Some(drag) = self.0.as_mut().filter(|drag| &drag.source == source) {
+            drag.dropped = true;
+        }
+    }
+
+    /// Our drag, when `source` is its: it is over, and only this once.
+    fn end(&mut self, source: &S) -> Option<OwnedDrag<S>> {
+        if self.0.as_ref().is_some_and(|drag| &drag.source == source) {
+            self.0.take()
+        } else {
+            None
+        }
+    }
 }
 
 /// Told how the drag ended: whether the files were dropped.
@@ -118,17 +166,6 @@ impl std::fmt::Debug for Ended {
 struct OwnedSelection {
     source: WlDataSource,
     text: Arc<str>,
-}
-
-impl Inner {
-    /// Our drag, when `source` is its: it is over.
-    fn take_drag(&mut self, source: &WlDataSource) -> Option<OwnedDrag> {
-        if self.dragging.as_ref().is_some_and(|drag| &drag.source == source) {
-            self.dragging.take()
-        } else {
-            None
-        }
-    }
 }
 
 impl ClipboardState {
@@ -168,13 +205,7 @@ impl ClipboardState {
     pub fn add_seat(&self, seat: ObjectId, device: WlDataDevice) {
         let mut inner = self.inner.lock().unwrap();
         inner.seats.retain(|entry| entry.seat != seat);
-        inner.seats.push(SeatClipboard {
-            seat,
-            device,
-            serial: None,
-            pressed: None,
-            press_serial: None,
-        });
+        inner.seats.push(SeatClipboard { seat, device, serial: None, press: None });
     }
 
     pub fn remove_seat(&self, seat: &ObjectId) {
@@ -206,24 +237,17 @@ impl ClipboardState {
         if inner.owned.as_ref().is_some_and(|owned| &owned.source == source) {
             inner.owned = None;
         }
-        let drag = inner.take_drag(source);
+        let drag = inner.dragging.end(source);
         drop(inner);
         source.destroy();
         if let Some(drag) = drag {
-            (drag.ended.0)(drag.dropped);
+            drag.tell();
         }
     }
 
     /// Sends our selection's text through the pipe the compositor gave us.
     pub fn send(&self, source: &WlDataSource, mime_type: &str, pipe: WritePipe) {
-        let dragged = {
-            let inner = self.inner.lock().unwrap();
-            inner
-                .dragging
-                .as_ref()
-                .filter(|drag| &drag.source == source)
-                .map(|drag| drag.uris.clone())
-        };
+        let dragged = self.inner.lock().unwrap().dragging.uris(source);
         let text = match dragged {
             Some(uris) if mime_type == URI_LIST => uris,
             Some(_) => return,
@@ -333,19 +357,29 @@ impl ClipboardState {
         Ok(((*mime).to_string(), bytes))
     }
 
-    /// Records the surface that took a button press on a seat.
-    pub fn note_press(&self, seat: &ObjectId, surface: &WlSurface, serial: u32) {
+    /// Records a button press on a seat, which a drag can start from.
+    pub fn note_press(&self, seat: &ObjectId, surface: &WlSurface, serial: u32, button: u32) {
         let mut inner = self.inner.lock().unwrap();
         if let Some(entry) = inner.seats.iter_mut().find(|entry| &entry.seat == seat) {
-            entry.pressed = Some(surface.clone());
-            entry.press_serial = Some(serial);
+            entry.press = Some(Press { surface: surface.clone(), serial, button });
+        }
+    }
+
+    /// Forgets the press recorded on a seat: `button` was let go, or (`None`) the pointer left.
+    pub fn forget_press(&self, seat: &ObjectId, button: Option<u32>) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(entry) = inner.seats.iter_mut().find(|entry| &entry.seat == seat) {
+            if button.map_or(true, |button| {
+                entry.press.as_ref().is_some_and(|press| press.button == button)
+            }) {
+                entry.press = None;
+            }
         }
     }
 
     /// Starts dragging `paths`, offered to the window under the pointer as a `text/uri-list` of
-    /// files, from the surface that took the latest button press. Only valid while that button
-    /// is still down: the compositor refuses it otherwise. `ended` is told whether they were
-    /// dropped.
+    /// files, from the surface that took the latest button press. That button must still be down,
+    /// and one press starts one drag. `ended` is told whether they were dropped.
     pub fn start_file_drag(
         &self,
         paths: &[PathBuf],
@@ -357,26 +391,34 @@ impl ClipboardState {
         if paths.is_empty() {
             return Err(io::Error::new(ErrorKind::InvalidInput, "nothing to drag"));
         }
+        if paths.iter().any(|path| !path.is_absolute()) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "a dragged file's path is relative",
+            ));
+        }
         let mut inner = self.inner.lock().unwrap();
-        let Some(entry) = Self::active_device(&inner) else {
+        let seat = Self::active_device(&inner).map(|entry| entry.seat.clone());
+        let Some(entry) = inner.seats.iter_mut().find(|entry| Some(&entry.seat) == seat.as_ref())
+        else {
             return Err(io::Error::new(ErrorKind::NotFound, "no seat"));
         };
-        let (Some(serial), Some(origin)) = (entry.press_serial, entry.pressed.as_ref()) else {
-            return Err(io::Error::new(ErrorKind::Other, "no button press to start a drag for"));
+        let Some(press) = entry.press.take() else {
+            return Err(io::Error::new(ErrorKind::Other, "no button is down to start a drag for"));
         };
 
         let source = manager.create_data_source(&self.queue_handle, DataSourceData::default());
         source.offer(URI_LIST.to_owned());
         source.set_actions(DndAction::Copy);
-        entry.device.start_drag(Some(&source), origin, None, serial);
+        entry.device.start_drag(Some(&source), &press.surface, None, press.serial);
 
         let uris: String = paths.iter().map(|path| uri_line(path)).collect();
         let drag = OwnedDrag { source, uris: uris.into(), dropped: false, ended: Ended(ended) };
-        let previous = inner.dragging.replace(drag);
+        let previous = inner.dragging.0.replace(drag);
         drop(inner);
         if let Some(previous) = previous {
             previous.source.destroy();
-            (previous.ended.0)(previous.dropped);
+            previous.tell();
         }
         // A full socket is not a failed drag: the request goes out with the next flush.
         match self.connection.flush() {
@@ -386,7 +428,9 @@ impl ClipboardState {
                 Ok(())
             },
             Err(error) => {
-                self.inner.lock().unwrap().dragging = None;
+                if let Some(drag) = self.inner.lock().unwrap().dragging.0.take() {
+                    drag.source.destroy();
+                }
                 Err(io::Error::new(ErrorKind::Other, error))
             },
             Ok(()) => Ok(()),
@@ -395,18 +439,15 @@ impl ClipboardState {
 
     /// Notes that the files of our drag were let go on a window, which may still read them.
     pub fn drag_dropped(&self, source: &WlDataSource) {
-        let mut inner = self.inner.lock().unwrap();
-        if let Some(drag) = inner.dragging.as_mut().filter(|drag| &drag.source == source) {
-            drag.dropped = true;
-        }
+        self.inner.lock().unwrap().dragging.note_drop(source);
     }
 
     /// Forgets the drag once the window it was dropped on is done with it.
     pub fn drag_finished(&self, source: &WlDataSource) {
-        let drag = self.inner.lock().unwrap().take_drag(source);
+        let drag = self.inner.lock().unwrap().dragging.end(source);
         if let Some(drag) = drag {
             source.destroy();
-            (drag.ended.0)(true);
+            drag.tell();
         }
     }
 
@@ -454,8 +495,12 @@ impl ClipboardState {
 
 impl Drop for ClipboardState {
     fn drop(&mut self) {
-        if let Some(owned) = self.inner.get_mut().unwrap().owned.take() {
+        let inner = self.inner.get_mut().unwrap();
+        if let Some(owned) = inner.owned.take() {
             owned.source.destroy();
+        }
+        if let Some(drag) = inner.dragging.0.take() {
+            drag.source.destroy();
         }
     }
 }
@@ -579,6 +624,50 @@ mod tests {
         let name = std::ffi::OsStr::from_bytes(b"/tmp/a\r\nfile:///etc/passwd\xff%");
         let line = uri_line(std::path::Path::new(name));
         assert_eq!(line, "file:///tmp/a%0D%0Afile%3A///etc/passwd%FF%25\r\n");
+    }
+
+    /// A drag from source 1, and what its callback has been told.
+    fn a_drag() -> (Dragging<u32>, Arc<Mutex<Vec<bool>>>) {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let ended = Ended(Box::new({
+            let told = told.clone();
+            move |dropped| told.lock().unwrap().push(dropped)
+        }));
+        let drag = OwnedDrag { source: 1, uris: "file:///a\r\n".into(), dropped: false, ended };
+        (Dragging(Some(drag)), told)
+    }
+
+    /// What the callback is told when the drag gets `events` (`true`: the files are let go on a
+    /// window; `false`: the drag is over, finished or cancelled) for `source`.
+    fn told_after(source: u32, events: &[bool]) -> Vec<bool> {
+        let (mut dragging, told) = a_drag();
+        for &let_go in events {
+            if let_go {
+                dragging.note_drop(&source);
+            } else if let Some(drag) = dragging.end(&source) {
+                drag.tell();
+            }
+        }
+        let told = told.lock().unwrap().clone();
+        told
+    }
+
+    #[test]
+    fn the_end_of_a_drag_is_told_once_with_whether_it_was_dropped() {
+        assert_eq!(told_after(1, &[]), [], "nothing before it ends");
+        assert_eq!(told_after(1, &[false]), [false], "cancelled");
+        assert_eq!(told_after(1, &[true]), [], "let go, and still being read");
+        assert_eq!(told_after(1, &[true, false]), [true], "let go, then finished or cancelled");
+        assert_eq!(told_after(1, &[true, false, false]), [true], "finished, then cancelled");
+        assert_eq!(told_after(1, &[false, true, false]), [false], "nothing after the end");
+    }
+
+    #[test]
+    fn another_source_is_not_our_drags() {
+        assert_eq!(told_after(2, &[true, false]), []);
+        let (dragging, _) = a_drag();
+        assert_eq!(dragging.uris(&1).as_deref(), Some("file:///a\r\n"));
+        assert_eq!(dragging.uris(&2), None);
     }
 
     #[test]
