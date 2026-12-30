@@ -105,8 +105,8 @@ impl Clipboard {
 
     /// Starts dragging `paths` (absolute paths of files that exist) out of the window, to whatever
     /// the pointer goes to: other programs get them as a `text/uri-list`. It starts from the
-    /// surface that took the latest button press, and fails when that button isn't down any more,
-    /// or when it already started a drag. Once the compositor takes the drag, this window gets no
+    /// surface that took the latest button press still held, and fails when no button is, or when
+    /// that press already started a drag. Once the compositor takes the drag, this window gets no
     /// more pointer events until the drag ends.
     ///
     /// `ended` is called once the drag is over, with whether the files were let go on something

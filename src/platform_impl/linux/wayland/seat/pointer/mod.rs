@@ -143,7 +143,7 @@ impl PointerHandler for WinitState {
 
                     // Remove the active surface.
                     pointer.winit_data().inner.lock().unwrap().surface = None;
-                    self.clipboard.forget_press(&seat.id(), None);
+                    self.clipboard.note_leave(&seat.id());
 
                     self.events_sink
                         .push_window_event(WindowEvent::CursorLeft { device_id }, window_id);
@@ -162,9 +162,9 @@ impl PointerHandler for WinitState {
                     // A drag we start must name the surface and the serial of a press that is
                     // still held.
                     if matches!(kind, PointerEventKind::Press { .. }) {
-                        self.clipboard.note_press(&seat.id(), surface, serial, button);
+                        self.clipboard.note_press(seat.id(), surface, serial, button);
                     } else {
-                        self.clipboard.forget_press(&seat.id(), Some(button));
+                        self.clipboard.note_release(&seat.id(), button);
                     }
 
                     let button = wayland_button_to_winit(button);

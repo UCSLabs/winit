@@ -29,7 +29,7 @@ use sctk::reexports::client::{Connection, Proxy, QueueHandle};
 use crate::platform_impl::wayland::state::WinitState;
 
 /// The type of a list of files, one URI to a line (RFC 2483).
-const URI_LIST: &str = "text/uri-list";
+pub(super) const URI_LIST: &str = "text/uri-list";
 
 /// `path` as a `file:` URI and the CRLF that ends its line in a `text/uri-list`.
 fn uri_line(path: &std::path::Path) -> String {
@@ -78,6 +78,8 @@ struct Inner {
     active_seat: Option<ObjectId>,
     /// The selection we offer, until another client takes the selection.
     owned: Option<OwnedSelection>,
+    /// The buttons held on our surfaces, which a drag can start from.
+    presses: Presses,
     /// The files of a drag we started, until it ends.
     dragging: Dragging,
 }
@@ -88,17 +90,51 @@ struct SeatClipboard {
     device: WlDataDevice,
     /// The serial of the latest input event on this seat, which setting the selection needs.
     serial: Option<u32>,
-    /// The latest button press on this seat, while a drag can still start from it.
-    press: Option<Press>,
 }
 
-/// A button press on one of our surfaces: a drag must name both, and a button's serial, not a
-/// key's.
+/// A button held on one of our surfaces: a drag must name both, and a button's serial, not a
+/// key's. (The tests have seats and surfaces of their own.)
 #[derive(Debug)]
-struct Press {
-    surface: WlSurface,
+struct Press<Seat = ObjectId, Surface = WlSurface> {
+    seat: Seat,
+    surface: Surface,
     serial: u32,
     button: u32,
+}
+
+/// The buttons held on our surfaces, on any seat, the latest press last.
+#[derive(Debug)]
+struct Presses<Seat = ObjectId, Surface = WlSurface>(Vec<Press<Seat, Surface>>);
+
+impl<Seat, Surface> Default for Presses<Seat, Surface> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<Seat: PartialEq, Surface> Presses<Seat, Surface> {
+    fn note(&mut self, press: Press<Seat, Surface>) {
+        self.release(&press.seat, press.button);
+        self.0.push(press);
+    }
+
+    fn release(&mut self, seat: &Seat, button: u32) {
+        self.0.retain(|press| &press.seat != seat || press.button != button);
+    }
+
+    /// Forgets a seat's presses: its pointer left, or the seat is gone.
+    fn forget(&mut self, seat: &Seat) {
+        self.0.retain(|press| &press.seat != seat);
+    }
+
+    /// The latest press on a surface that is still `alive`, for a drag to start from. The drag
+    /// takes the pointer, so that seat's presses are used up.
+    fn take_latest(&mut self, alive: impl Fn(&Surface) -> bool) -> Option<Press<Seat, Surface>> {
+        self.0.retain(|press| alive(&press.surface));
+        let latest = self.0.pop()?;
+        self.forget(&latest.seat);
+        Some(latest)
+    }
 }
 
 /// The `text/uri-list` of a drag of files we started. (`S` is its source; the tests have one of
@@ -205,12 +241,13 @@ impl ClipboardState {
     pub fn add_seat(&self, seat: ObjectId, device: WlDataDevice) {
         let mut inner = self.inner.lock().unwrap();
         inner.seats.retain(|entry| entry.seat != seat);
-        inner.seats.push(SeatClipboard { seat, device, serial: None, press: None });
+        inner.seats.push(SeatClipboard { seat, device, serial: None });
     }
 
     pub fn remove_seat(&self, seat: &ObjectId) {
         let mut inner = self.inner.lock().unwrap();
         inner.seats.retain(|entry| &entry.seat != seat);
+        inner.presses.forget(seat);
         if inner.active_seat.as_ref() == Some(seat) {
             inner.active_seat = None;
         }
@@ -357,28 +394,24 @@ impl ClipboardState {
         Ok(((*mime).to_string(), bytes))
     }
 
-    /// Records a button press on a seat, which a drag can start from.
-    pub fn note_press(&self, seat: &ObjectId, surface: &WlSurface, serial: u32, button: u32) {
-        let mut inner = self.inner.lock().unwrap();
-        if let Some(entry) = inner.seats.iter_mut().find(|entry| &entry.seat == seat) {
-            entry.press = Some(Press { surface: surface.clone(), serial, button });
-        }
+    /// Records a button press on one of our surfaces, which a drag can start from.
+    pub fn note_press(&self, seat: ObjectId, surface: &WlSurface, serial: u32, button: u32) {
+        let press = Press { seat, surface: surface.clone(), serial, button };
+        self.inner.lock().unwrap().presses.note(press);
     }
 
-    /// Forgets the press recorded on a seat: `button` was let go, or (`None`) the pointer left.
-    pub fn forget_press(&self, seat: &ObjectId, button: Option<u32>) {
-        let mut inner = self.inner.lock().unwrap();
-        if let Some(entry) = inner.seats.iter_mut().find(|entry| &entry.seat == seat) {
-            if button.map_or(true, |button| {
-                entry.press.as_ref().is_some_and(|press| press.button == button)
-            }) {
-                entry.press = None;
-            }
-        }
+    /// Records that a button was let go.
+    pub fn note_release(&self, seat: &ObjectId, button: u32) {
+        self.inner.lock().unwrap().presses.release(seat, button);
+    }
+
+    /// Records that a seat's pointer left our surface.
+    pub fn note_leave(&self, seat: &ObjectId) {
+        self.inner.lock().unwrap().presses.forget(seat);
     }
 
     /// Starts dragging `paths`, offered to the window under the pointer as a `text/uri-list` of
-    /// files, from the surface that took the latest button press. That button must still be down,
+    /// files, from the surface that took the latest button press. The button must still be down,
     /// and one press starts one drag. `ended` is told whether they were dropped.
     pub fn start_file_drag(
         &self,
@@ -398,22 +431,28 @@ impl ClipboardState {
             ));
         }
         let mut inner = self.inner.lock().unwrap();
-        let seat = Self::active_device(&inner).map(|entry| entry.seat.clone());
-        let Some(entry) = inner.seats.iter_mut().find(|entry| Some(&entry.seat) == seat.as_ref())
-        else {
-            return Err(io::Error::new(ErrorKind::NotFound, "no seat"));
-        };
-        let Some(press) = entry.press.take() else {
+        let Some(press) = inner.presses.take_latest(Proxy::is_alive) else {
             return Err(io::Error::new(ErrorKind::Other, "no button is down to start a drag for"));
+        };
+        let Some(entry) = inner.seats.iter().find(|entry| entry.seat == press.seat) else {
+            return Err(io::Error::new(ErrorKind::NotFound, "no seat"));
         };
 
         let source = manager.create_data_source(&self.queue_handle, DataSourceData::default());
         source.offer(URI_LIST.to_owned());
-        source.set_actions(DndAction::Copy);
+        // An older compositor knows no actions, and takes the request for a protocol error.
+        if source.version() >= 3 {
+            source.set_actions(DndAction::Copy);
+        }
         entry.device.start_drag(Some(&source), &press.surface, None, press.serial);
 
         let uris: String = paths.iter().map(|path| uri_line(path)).collect();
-        let drag = OwnedDrag { source, uris: uris.into(), dropped: false, ended: Ended(ended) };
+        let drag = OwnedDrag {
+            source: source.clone(),
+            uris: uris.into(),
+            dropped: false,
+            ended: Ended(ended),
+        };
         let previous = inner.dragging.0.replace(drag);
         drop(inner);
         if let Some(previous) = previous {
@@ -428,7 +467,7 @@ impl ClipboardState {
                 Ok(())
             },
             Err(error) => {
-                if let Some(drag) = self.inner.lock().unwrap().dragging.0.take() {
+                if let Some(drag) = self.inner.lock().unwrap().dragging.end(&source) {
                     drag.source.destroy();
                 }
                 Err(io::Error::new(ErrorKind::Other, error))
@@ -624,6 +663,43 @@ mod tests {
         let name = std::ffi::OsStr::from_bytes(b"/tmp/a\r\nfile:///etc/passwd\xff%");
         let line = uri_line(std::path::Path::new(name));
         assert_eq!(line, "file:///tmp/a%0D%0Afile%3A///etc/passwd%FF%25\r\n");
+    }
+
+    /// The buttons held after `events` (seat, button, whether it was pressed), each press on the
+    /// surface and with the serial of its place in the list.
+    fn held(events: &[(u32, u32, bool)]) -> Presses<u32, usize> {
+        let mut presses = Presses::default();
+        for (surface, &(seat, button, pressed)) in events.iter().enumerate() {
+            if pressed {
+                presses.note(Press { seat, surface, serial: surface as u32, button });
+            } else {
+                presses.release(&seat, button);
+            }
+        }
+        presses
+    }
+
+    #[test]
+    fn a_drag_starts_from_the_latest_press_still_held() {
+        let start = |events: &[_]| held(events).take_latest(|_| true).map(|press| press.serial);
+        assert_eq!(start(&[]), None);
+        assert_eq!(start(&[(1, 1, true)]), Some(0));
+        assert_eq!(start(&[(1, 1, true), (1, 1, false)]), None, "let go");
+        assert_eq!(start(&[(1, 1, true), (1, 2, true)]), Some(1), "the later of two");
+        assert_eq!(start(&[(1, 1, true), (1, 2, true), (1, 2, false)]), Some(0), "the other one");
+        assert_eq!(start(&[(1, 1, true), (2, 1, true), (2, 1, false)]), Some(0), "another seat's");
+        assert_eq!(start(&[(1, 1, true), (1, 1, true), (1, 1, false)]), None, "a release missed");
+    }
+
+    #[test]
+    fn a_press_is_used_once_and_goes_with_its_surface_and_its_pointer() {
+        let both = [(1, 1, true), (1, 2, true), (2, 1, true)];
+        let mut presses = held(&both);
+        assert_eq!(presses.take_latest(|&surface| surface != 2).map(|press| press.serial), Some(1));
+        assert!(presses.take_latest(|_| true).is_none(), "used up, and the closed window's gone");
+        let mut presses = held(&both);
+        presses.forget(&2);
+        assert_eq!(presses.take_latest(|_| true).map(|press| press.serial), Some(1));
     }
 
     /// A drag from source 1, and what its callback has been told.

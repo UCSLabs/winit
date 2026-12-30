@@ -25,10 +25,9 @@ use sctk::reexports::client::protocol::wl_surface::WlSurface;
 use sctk::reexports::client::{Connection, Proxy, QueueHandle};
 
 use crate::event::WindowEvent;
+use crate::platform_impl::wayland::clipboard::URI_LIST;
 use crate::platform_impl::wayland::state::WinitState;
 use crate::platform_impl::wayland::{make_wid, WindowId};
-
-const URI_LIST: &str = "text/uri-list";
 
 /// The most bytes read for a dragged list; a longer list is dropped whole.
 const MAX_URI_LIST_BYTES: usize = 1024 * 1024;
