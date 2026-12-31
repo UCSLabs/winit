@@ -111,9 +111,10 @@ impl Clipboard {
     ///
     /// `ended` is called once the drag is over, with whether the files were let go on something
     /// that may still read them (`false`: the drag was cancelled). A compositor too old to say
-    /// counts as `true`. It is called on the event loop's thread, or, when the compositor never
-    /// said how the drag ended, on the thread that starts the next one. It is not called when this
-    /// returns an error, nor when the event loop ends first.
+    /// counts as `true`. The event loop's thread calls it. If another drag is started before the
+    /// event loop has got to the end of this one, the thread that starts it calls `ended` first,
+    /// with what is known by then. It is not called when this returns an error, nor when the event
+    /// loop ends before the drag.
     pub fn start_file_drag(
         &self,
         paths: &[std::path::PathBuf],
