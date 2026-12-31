@@ -325,9 +325,7 @@ impl WindowFlags {
             return;
         }
 
-        let shown = diff.contains(WindowFlags::VISIBLE)
-            && new.contains(WindowFlags::VISIBLE)
-            && !new.contains(WindowFlags::MINIMIZED);
+        let shown = diff.contains(WindowFlags::VISIBLE) && new.contains(WindowFlags::VISIBLE);
 
         if new.contains(WindowFlags::VISIBLE) {
             let flag = if !self.contains(WindowFlags::MARKER_ACTIVATE) {
@@ -434,6 +432,7 @@ impl WindowFlags {
         // neither that nor a later click gives it the focus back: `Focused(true)` is never sent.
         // Maximizing a hidden window does the same, as it shows the window and hides it again.
         // This is the focus within the thread: it doesn't bring the window to the foreground.
+        // A minimized window is given none: the system refuses it.
         if shown && unsafe { GetActiveWindow() == window && GetFocus() == 0 } {
             unsafe { SetFocus(window) };
         }

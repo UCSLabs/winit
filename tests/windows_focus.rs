@@ -95,8 +95,10 @@ struct App {
     wrong: Vec<String>,
 }
 
+/// Kept until the loop has ended, so that none is destroyed while it runs.
 struct Windows {
-    plain: WindowId,
+    minimized: Window,
+    plain: Window,
     maximized: Window,
     behind: Window,
     deadline: Instant,
@@ -121,6 +123,12 @@ impl ApplicationHandler for App {
             event_loop.create_window(attributes).unwrap()
         };
 
+        // A minimized window shows no focus, and is given none.
+        let minimized = hidden();
+        minimized.set_minimized(true);
+        minimized.set_visible(true);
+        self.check("minimized while hidden, then shown", state(), (hwnd(&minimized), 0));
+
         let plain = hidden();
         plain.set_visible(true);
         let expected = (hwnd(&plain), hwnd(&plain));
@@ -138,7 +146,6 @@ impl ApplicationHandler for App {
         self.check("the focus put in a child of the hidden window", state(), expected);
         plain.set_visible(true);
         self.check("shown while its child has the focus", state(), expected);
-        let plain = plain.id();
 
         let maximized = hidden();
         maximized.set_maximized(true);
@@ -159,7 +166,7 @@ impl ApplicationHandler for App {
         unsafe { PostMessageW(hwnd(&maximized), WM_SYSCHAR, usize::from(VK_RETURN), 1) };
 
         let deadline = Instant::now() + Duration::from_secs(10);
-        self.windows = Some(Windows { plain, maximized, behind, deadline });
+        self.windows = Some(Windows { minimized, plain, maximized, behind, deadline });
         event_loop.set_control_flow(ControlFlow::Poll);
     }
 
@@ -187,8 +194,10 @@ fn a_window_shown_in_the_background_gets_the_focus_of_its_thread() {
     event_loop.run_app(&mut app).unwrap();
 
     let windows = app.windows.take().expect("resumed");
+    app.check("focus of the minimized", app.focused(windows.minimized.id()), vec![]);
     // Told only once the program is in the foreground, and then for each time it was shown.
-    app.check("focus of the first", app.focused(windows.plain), vec![true, false, true, false]);
+    let shown_twice = vec![true, false, true, false];
+    app.check("focus of the first", app.focused(windows.plain.id()), shown_twice);
     app.check("focus of the maximized", app.focused(windows.maximized.id()), vec![true, false]);
     app.check("focus of the one behind", app.focused(windows.behind.id()), vec![]);
     assert!(app.wrong.is_empty(), "{:#?}", app.wrong);
