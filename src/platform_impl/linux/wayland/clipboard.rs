@@ -440,8 +440,10 @@ impl ClipboardState {
 
         let source = manager.create_data_source(&self.queue_handle, DataSourceData::default());
         source.offer(URI_LIST.to_owned());
-        // An older compositor knows no actions, and takes the request for a protocol error.
-        if source.version() >= 3 {
+        // An older compositor takes this request for a protocol error, and never says that the files
+        // were dropped: there they count as dropped from the start, as they may still be read.
+        let says_drops = source.version() >= 3;
+        if says_drops {
             source.set_actions(DndAction::Copy);
         }
         entry.device.start_drag(Some(&source), &press.surface, None, press.serial);
@@ -450,7 +452,7 @@ impl ClipboardState {
         let drag = OwnedDrag {
             source: source.clone(),
             uris: uris.into(),
-            dropped: false,
+            dropped: !says_drops,
             ended: Ended(ended),
         };
         let previous = inner.dragging.0.replace(drag);
@@ -609,6 +611,7 @@ fn read_within(mut file: File, max_bytes: usize, limit: Duration) -> io::Result<
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::sync::mpsc;
 
     fn pipe_with(bytes: &[u8]) -> File {
         let mut fds = [0; 2];
@@ -702,13 +705,10 @@ mod tests {
         assert_eq!(presses.take_latest(|_| true).map(|press| press.serial), Some(1));
     }
 
-    /// A drag from source 1, and what its callback has been told.
-    fn a_drag() -> (Dragging<u32>, Arc<Mutex<Vec<bool>>>) {
-        let told = Arc::new(Mutex::new(Vec::new()));
-        let ended = Ended(Box::new({
-            let told = told.clone();
-            move |dropped| told.lock().unwrap().push(dropped)
-        }));
+    /// A drag from source 1, and what its callback is told.
+    fn a_drag() -> (Dragging<u32>, mpsc::Receiver<bool>) {
+        let (tell, told) = mpsc::channel();
+        let ended = Ended(Box::new(move |dropped| tell.send(dropped).unwrap()));
         let drag = OwnedDrag { source: 1, uris: "file:///a\r\n".into(), dropped: false, ended };
         (Dragging(Some(drag)), told)
     }
@@ -724,8 +724,7 @@ mod tests {
                 drag.tell();
             }
         }
-        let told = told.lock().unwrap().clone();
-        told
+        told.try_iter().collect()
     }
 
     #[test]
