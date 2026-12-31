@@ -25,10 +25,9 @@ use sctk::reexports::client::protocol::wl_surface::WlSurface;
 use sctk::reexports::client::{Connection, Proxy, QueueHandle};
 
 use crate::event::WindowEvent;
+use crate::platform_impl::wayland::clipboard::URI_LIST;
 use crate::platform_impl::wayland::state::WinitState;
 use crate::platform_impl::wayland::{make_wid, WindowId};
-
-const URI_LIST: &str = "text/uri-list";
 
 /// The most bytes read for a dragged list; a longer list is dropped whole.
 const MAX_URI_LIST_BYTES: usize = 1024 * 1024;
@@ -293,7 +292,7 @@ impl DataOfferHandler for WinitState {
     }
 }
 
-// Winit offers data only for the clipboard.
+// Winit offers data only for the clipboard and for files dragged out of a window.
 impl DataSourceHandler for WinitState {
     fn accept_mime(
         &mut self,
@@ -319,9 +318,13 @@ impl DataSourceHandler for WinitState {
         self.clipboard.source_cancelled(source);
     }
 
-    fn dnd_dropped(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
+    fn dnd_dropped(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
+        self.clipboard.drag_dropped(source);
+    }
 
-    fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
+    fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
+        self.clipboard.drag_finished(source);
+    }
 
     fn action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: DndAction) {}
 }

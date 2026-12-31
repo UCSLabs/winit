@@ -103,6 +103,26 @@ impl Clipboard {
         self.state()?.store_text(text.into())
     }
 
+    /// Starts dragging `paths` (absolute paths of files that exist) out of the window, to whatever
+    /// the pointer goes to: other programs get them as a `text/uri-list`. It starts from the
+    /// surface that took the latest button press still held, and fails when no button is, or when
+    /// that press already started a drag. Once the compositor takes the drag, this window gets no
+    /// more pointer events until the drag ends.
+    ///
+    /// `ended` is called once the drag is over, with whether the files were let go on something
+    /// that may still read them (`false`: the drag was cancelled). A compositor too old to say
+    /// counts as `true`. The event loop's thread calls it. If another drag is started before the
+    /// event loop has got to the end of this one, the thread that starts it calls `ended` first,
+    /// with what is known by then. It is not called when this returns an error, nor when the event
+    /// loop ends before the drag.
+    pub fn start_file_drag(
+        &self,
+        paths: &[std::path::PathBuf],
+        ended: impl FnOnce(bool) + Send + 'static,
+    ) -> io::Result<()> {
+        self.state()?.start_file_drag(paths, Box::new(ended))
+    }
+
     fn state(&self) -> io::Result<Arc<crate::platform_impl::wayland::ClipboardState>> {
         self.state
             .upgrade()
